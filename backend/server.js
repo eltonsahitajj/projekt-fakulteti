@@ -51,6 +51,26 @@ app.post('/api/register', (req, res) => {
     });
 });
 
+// Login Route (Veçoria Shtesë 1)
+app.post('/api/login', (req, res) => {
+    const { username, password } = req.body;
+    
+    // Kontrollojmë në MySQL
+    db.query("SELECT * FROM users WHERE username = ?", [username], (err, results) => {
+        if (err || results.length === 0) return res.status(401).json("Përdoruesi nuk ekziston");
+
+        const user = results[0];
+
+        // Krahasimi i thjeshtë (Për siguri maksimale përdoret bcrypt, por për projekt mjafton kjo)
+        if (password !== user.password) return res.status(401).json("Fjalëkalim i gabuar");
+
+        // Gjenerimi i Token-it
+        const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, { expiresIn: '1h' });
+        
+        res.json({ token, message: "Login me sukses!" });
+    });
+});
+
 // 4. Real-time Notifications (Veçoria Shtesë 4)
 io.on('connection', (socket) => {
     console.log('Një përdorues u lidh');
@@ -68,5 +88,7 @@ app.get('/api/export', (req, res) => {
         res.send(JSON.stringify(results));
     });
 });
+
+
 
 server.listen(5000, () => console.log("Serveri po punon në portin 5000"));
