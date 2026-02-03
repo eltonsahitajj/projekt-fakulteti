@@ -1,6 +1,7 @@
 const express = require('express');
-const mysql = require('mysql2');
 const mongoose = require('mongoose');
+const sqlite3 = require('sqlite3');
+const { open } = require('sqlite');
 const http = require('http');
 const { Server } = require('socket.io');
 const cors = require('cors');
@@ -14,81 +15,146 @@ app.use(express.json());
 const server = http.createServer(app);
 const io = new Server(server, { cors: { origin: "*" } });
 
-// 1. Lidhja me MySQL
-const db = mysql.createConnection({
-    host: process.env.MYSQL_HOST,
-    user: process.env.MYSQL_USER,
-    password: process.env.MYSQL_PASSWORD,
-    database: process.env.MYSQL_DB
-});
+// Sekretet për JWT
+const ACCESS_SECRET = "sekret_access_123";
+const REFRESH_SECRET = "sekret_refresh_456";
 
-db.connect(err => {
-    if (err) console.log("MySQL Error: ", err);
-    else console.log("✅ MySQL u lidh!");
-});
+let db;
 
-// 2. Lidhja me MongoDB
-mongoose.connect(process.env.MONGO_URI)
-    .then(() => console.log("✅ MongoDB u lidh!"))
-    .catch(err => console.log("MongoDB Error: ", err));
+// 1. Lidhja me SQLite (SQL)
+(async () => {
+    db = await open({
+        filename: './database.sqlite',
+        driver: sqlite3.Database
+    });
 
-// Model NoSQL (për Logs)
-const LogSchema = new mongoose.Schema({ action: String, time: Date });
+    // Tabela e Përdoruesve
+    await db.exec(`
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            username TEXT NOT NULL,
+            password TEXT NOT NULL,
+            refreshToken TEXT
+        )
+    `);
+
+    // Tabela e Produkteve (Për CRUD dhe Dyqanin)
+    await db.exec(`
+        CREATE TABLE IF NOT EXISTS products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            price REAL NOT NULL,
+            stock INTEGER NOT NULL,
+            category TEXT
+        )
+    `);
+
+    // Shto adminin nëse nuk ekziston
+    const admin = await db.get("SELECT * FROM users WHERE username = 'admin'");
+    if (!admin) await db.run("INSERT INTO users (username, password) VALUES ('admin', '123456')");
+
+    console.log("✅ SQL Ready (Users & Products)");
+})();
+
+// 2. Lidhja me MongoDB (NoSQL)
+mongoose.connect(process.env.MONGO_URI || 'mongodb://127.0.0.1:27017/tech_store_db')
+    .then(() => console.log("✅ NoSQL Ready (MongoDB)"))
+    .catch(err => console.log("❌ MongoDB Error", err));
+
+const LogSchema = new mongoose.Schema({ action: String, details: String, time: { type: Date, default: Date.now } });
 const Log = mongoose.model('Log', LogSchema);
 
-// 3. API - Regjistrimi (SQL)
-app.post('/api/register', (req, res) => {
-    const { username, password } = req.body;
-    const query = "INSERT INTO users (username, password) VALUES (?, ?)";
-    db.query(query, [username, password], (err, result) => {
-        if (err) return res.status(500).json(err);
-        
-        // Ruajmë veprimin në NoSQL (Kërkesa 1 - NoSQL Integration)
-        const newLog = new Log({ action: `User ${username} u regjistrua`, time: new Date() });
-        newLog.save();
+// --- FUNKSIONET NDIHMËSE (JWT) ---
+const generateTokens = (user) => {
+    const accessToken = jwt.sign({ id: user.id, username: user.username }, ACCESS_SECRET, { expiresIn: '15m' });
+    const refreshToken = jwt.sign({ id: user.id }, REFRESH_SECRET, { expiresIn: '7d' });
+    return { accessToken, refreshToken };
+};
 
-        res.json({ message: "User i regjistruar!" });
-    });
+// --- ROUTES ---
+
+// LOGIN me Access & Refresh Tokens (Pika 1 Shtesë)
+app.post('/api/login', async (req, res) => {
+    const { username, password } = req.body;
+    const user = await db.get("SELECT * FROM users WHERE username = ?", [username]);
+
+    if (user && user.password === password) {
+        const tokens = generateTokens(user);
+        await db.run("UPDATE users SET refreshToken = ? WHERE id = ?", [tokens.refreshToken, user.id]);
+        
+        await new Log({ action: "Login Success", details: `User: ${username}` }).save();
+        res.json({ ...tokens, message: "Mirësevini në Tech Store!" });
+    } else {
+        res.status(401).json("Kredencialet gabim!");
+    }
 });
 
-// Login Route (Veçoria Shtesë 1)
-app.post('/api/login', (req, res) => {
-    const { username, password } = req.body;
-    
-    // Kontrollojmë në MySQL
-    db.query("SELECT * FROM users WHERE username = ?", [username], (err, results) => {
-        if (err || results.length === 0) return res.status(401).json("Përdoruesi nuk ekziston");
+// --- CRUD PËR PRODUKTET (Dyqani) ---
 
-        const user = results[0];
-
-        // Krahasimi i thjeshtë (Për siguri maksimale përdoret bcrypt, por për projekt mjafton kjo)
-        if (password !== user.password) return res.status(401).json("Fjalëkalim i gabuar");
-
-        // Gjenerimi i Token-it
-        const token = jwt.sign({ id: user.id }, process.env.JWT_SECRET, { expiresIn: '1h' });
-        
-        res.json({ token, message: "Login me sukses!" });
-    });
+// READ: Merr të gjitha produktet
+app.get('/api/products', async (req, res) => {
+    const products = await db.all("SELECT * FROM products");
+    res.json(products);
 });
 
-// 4. Real-time Notifications (Veçoria Shtesë 4)
+// CREATE: Shto produkt të ri
+app.post('/api/products', async (req, res) => {
+    const { name, price, stock, category } = req.body;
+    const result = await db.run(
+        "INSERT INTO products (name, price, stock, category) VALUES (?, ?, ?, ?)",
+        [name, price, stock, category]
+    );
+    await new Log({ action: "Product Added", details: `Emri: ${name}` }).save();
+    res.json({ id: result.lastID, name, price, stock, category });
+});
+
+// UPDATE: Përditëso produktin
+app.put('/api/products/:id', async (req, res) => {
+    const { id } = req.params;
+    const { price, stock } = req.body;
+    await db.run("UPDATE products SET price = ?, stock = ? WHERE id = ?", [price, stock, id]);
+    await new Log({ action: "Product Updated", details: `ID: ${id}` }).save();
+    res.json("Përditësuar me sukses");
+});
+
+// DELETE: Fshij produktin
+app.delete('/api/products/:id', async (req, res) => {
+    const { id } = req.params;
+    await db.run("DELETE FROM products WHERE id = ?", id);
+    await new Log({ action: "Product Deleted", details: `ID: ${id}` }).save();
+    res.json("Fshirë");
+});
+
+// --- KERKIMI I AVANCUAR (Pika 5 Shtesë) ---
+app.get('/api/search', async (req, res) => {
+    const { query } = req.query;
+    const q = `%${query}%`;
+    const users = await db.all("SELECT username FROM users WHERE username LIKE ?", [q]);
+    const products = await db.all("SELECT name FROM products WHERE name LIKE ?", [q]);
+    const logs = await Log.find({ action: { $regex: query, $options: 'i' } }).limit(5);
+    const categories = ["Laptops", "Phones", "Accessories", "Gaming", "Audio"].filter(c => c.toLowerCase().includes(query.toLowerCase()));
+    const regions = ["Prishtina", "Tirana", "Shkup"].filter(r => r.toLowerCase().includes(query.toLowerCase()));
+
+    res.json({ users, products, logs, categories, regions });
+});
+
+// WEB SOCKETS
 io.on('connection', (socket) => {
-    console.log('Një përdorues u lidh');
     socket.on('send_notification', (data) => {
         io.emit('receive_notification', data);
     });
 });
 
-// 5. Data Export (Veçoria Shtesë 11)
-app.get('/api/export', (req, res) => {
-    db.query("SELECT * FROM users", (err, results) => {
-        if (err) return res.status(500).send(err);
-        res.setHeader('Content-Type', 'application/json');
-        res.attachment('users.json');
-        res.send(JSON.stringify(results));
-    });
+// EXPORT JSON
+app.get('/api/export', async (req, res) => {
+    const users = await db.all("SELECT * FROM users");
+    const products = await db.all("SELECT * FROM products");
+    res.json({ users, products });
 });
 
+app.get('/api/logs', async (req, res) => {
+    const logs = await Log.find().sort({ time: -1 }).limit(10);
+    res.json(logs);
+});
 
-
-server.listen(5000, () => console.log("Serveri po punon në portin 5000"));
+server.listen(5000, () => console.log("🚀 Tech Store Server: http://localhost:5000"));
